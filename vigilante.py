@@ -28,6 +28,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from email.message import EmailMessage
 from html.parser import HTMLParser
 from pathlib import Path
@@ -42,6 +43,7 @@ MARCADOR_PAGINA_OK = "the game"
 # Avisar de que el vigilante está "ciego" tras este número de fallos seguidos (~ cada 5 min).
 FALLOS_ANTES_DE_AVISAR = 6
 
+ZONA = ZoneInfo("Europe/Madrid")
 PRECIO_RE = re.compile(r"\d+[.,]\d{2}\s*€")
 
 
@@ -107,19 +109,28 @@ def analizar(lineas):
 
 # ---------------------------------------------------------------- avisos
 
-def enviar_telegram(texto):
+def _telegram(metodo, **parametros):
     token = os.environ.get("TELEGRAM_TOKEN", "").strip()
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not (token and chat):
-        return "Telegram no configurado"
-    datos = urllib.parse.urlencode({
-        "chat_id": chat,
-        "text": texto,
-        "disable_web_page_preview": "true",
-    }).encode()
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    datos = urllib.parse.urlencode(parametros).encode()
+    url = f"https://api.telegram.org/bot{token}/{metodo}"
     with urllib.request.urlopen(url, data=datos, timeout=30) as r:
-        r.read()
+        return json.loads(r.read().decode())
+
+
+def telegram_configurado():
+    return bool(os.environ.get("TELEGRAM_TOKEN", "").strip()
+                and os.environ.get("TELEGRAM_CHAT_ID", "").strip())
+
+
+def enviar_telegram(texto):
+    if not telegram_configurado():
+        return "Telegram no configurado"
+    boton = {"inline_keyboard": [[{"text": "🎟️ Ir a la web de entradas", "url": URL_EVENTO}]]}
+    _telegram("sendMessage",
+              chat_id=os.environ["TELEGRAM_CHAT_ID"].strip(),
+              text=texto,
+              disable_web_page_preview="true",
+              reply_markup=json.dumps(boton))
     return "Telegram enviado"
 
 
@@ -180,20 +191,58 @@ def resumen(a):
             + (" · aparece «agotado»" if a["agotado"] else ""))
 
 
+# ---------------------------------------------------------------- comandos del bot
+
+COMANDOS = [
+    {"command": "estado", "description": "Cómo está la página de entradas"},
+    {"command": "web", "description": "Enlace a la web de entradas"},
+    {"command": "prueba", "description": "Enviar un mensaje de prueba"},
+]
+
+
+def atender_comandos(estado, analisis, error):
+    """Lee los mensajes que le has escrito al bot desde la última ejecución y los responde."""
+    if not telegram_configurado():
+        return
+    mi_chat = os.environ["TELEGRAM_CHAT_ID"].strip()
+    try:
+        if not estado.get("comandos_registrados"):
+            _telegram("setMyCommands", commands=json.dumps(COMANDOS))
+            estado["comandos_registrados"] = True
+
+        respuesta = _telegram("getUpdates", offset=estado.get("telegram_offset", 0), timeout=0,
+                              allowed_updates=json.dumps(["message"]))
+        for upd in respuesta.get("result", []):
+            estado["telegram_offset"] = upd["update_id"] + 1
+            msg = upd.get("message") or {}
+            if str(msg.get("chat", {}).get("id")) != mi_chat:
+                continue  # solo te responde a ti
+            orden = (msg.get("text") or "").strip().split("@")[0].split(" ")[0].lower()
+            if orden == "/web":
+                enviar_telegram("Aquí tienes la web de las entradas 👇")
+            elif orden == "/prueba":
+                enviar_telegram("🧪 Prueba del vigilante de entradas\n\nLos avisos funcionan correctamente.")
+            elif orden == "/estado":
+                hora = datetime.now(ZONA).strftime("%d/%m %H:%M")
+                if error:
+                    texto = f"⚠️ Ahora mismo no puedo leer la página ({hora}).\nError: {error}"
+                else:
+                    venta = ("🎟️ Parece que YA están a la venta." if estado.get("avisado_venta")
+                             else "⏳ Todavía no están a la venta.")
+                    texto = f"{venta}\nÚltima revisión: {hora}\n{resumen(analisis)}"
+                enviar_telegram(texto)
+            elif orden in ("/start", "/ayuda", "/help"):
+                enviar_telegram("Hola 👋 Vigilo la página de las entradas y te aviso cuando cambie.\n\n"
+                                "/estado – cómo está la página\n/web – enlace a la web\n/prueba – mensaje de prueba\n\n"
+                                "Respondo en unos minutos: reviso los mensajes cada vez que reviso la web.")
+    except Exception as e:
+        print(f"  ERROR atendiendo comandos de Telegram: {e}", file=sys.stderr)
+
+
 # ---------------------------------------------------------------- principal
 
-def main():
-    ahora = datetime.now(timezone.utc)
-
-    if os.environ.get("MODO_PRUEBA", "").lower() == "true":
-        avisar("🧪 Prueba del vigilante de entradas",
-               "Si te llega este mensaje, los avisos funcionan correctamente.")
-        return
-
-    estado = cargar_estado()
-    estado["ultima_revision"] = ahora.strftime("%Y-%m-%d")  # un commit al día mantiene vivo el repositorio
-
-    # 1) Descargar y leer la página
+def revisar_pagina(estado):
+    """Revisa la web, envía los avisos que toquen y devuelve (analisis, error)."""
     try:
         lineas = texto_visible(descargar(URL_EVENTO))
         analisis = analizar(lineas)
@@ -207,29 +256,28 @@ def main():
             avisar("⚠️ El vigilante de entradas no puede leer la página",
                    f"Lleva {fallos} intentos seguidos fallando. Último error: {e}\n"
                    "Mientras tanto, revísala tú de vez en cuando. Te aviso cuando vuelva a funcionar.")
-        guardar_estado(estado)
-        return
+        return None, e
 
     if estado.get("fallos_seguidos", 0) >= FALLOS_ANTES_DE_AVISAR:
         avisar("✅ El vigilante de entradas vuelve a funcionar",
                f"Puedo leer la página de nuevo. Estado actual: {resumen(analisis)}")
     estado["fallos_seguidos"] = 0
 
-    # 2) Primera ejecución: guardar la situación de partida y confirmar que todo funciona
+    # Primera ejecución: guardar la situación de partida y confirmar que todo funciona
     if "base" not in estado:
         estado["base"] = analisis
         estado["lineas"] = lineas
         estado["avisado_venta"] = False
         print("Primera revisión, situación de partida:", resumen(analisis))
         avisar("✅ Vigilante de entradas activado",
-               f"Revisaré la página cada pocos minutos.\nSituación de partida: {resumen(analisis)}")
-        guardar_estado(estado)
-        return
+               f"Revisaré la página cada pocos minutos.\nSituación de partida: {resumen(analisis)}\n\n"
+               "Puedes escribirme /estado, /web o /prueba (respondo en unos minutos).")
+        return analisis, None
 
     base = estado["base"]
     print("Revisión:", resumen(analisis))
 
-    # 3) ¿Parece que ya se venden?
+    # ¿Parece que ya se venden?
     motivos = []
     if analisis["menciones_proximamente"] < base["menciones_proximamente"]:
         motivos.append("ha desaparecido el aviso «próximamente entradas a la venta»")
@@ -239,7 +287,7 @@ def main():
         motivos.append("aparece la palabra «agotado» (puede que algún tipo de entrada ya se haya vendido)")
 
     cambios = [l for l in difflib.unified_diff(estado.get("lineas", []), lineas, lineterm="", n=0)
-               if l.startswith("+") and not l.startswith("+++")]
+               if l.startswith("+") and not l.startswith("+++") and "copyright" not in l.lower()]
 
     if motivos and not estado.get("avisado_venta"):
         avisar("🎟️ ¡Parece que ya están a la venta las entradas!",
@@ -247,13 +295,26 @@ def main():
                + ("Texto nuevo en la página:\n" + "\n".join(cambios[:15]) if cambios else ""))
         estado["avisado_venta"] = True
     elif cambios:
-        # 4) Cualquier otro cambio en el texto (p. ej. anuncian la fecha de venta)
+        # Cualquier otro cambio en el texto (p. ej. anuncian la fecha de venta)
         avisar("ℹ️ La página de las entradas ha cambiado",
                "Texto nuevo:\n" + "\n".join(cambios[:15])
                + ("\n…" if len(cambios) > 15 else "")
                + f"\n\nEstado: {resumen(analisis)}")
 
     estado["lineas"] = lineas
+    return analisis, None
+
+
+def main():
+    if os.environ.get("MODO_PRUEBA", "").lower() == "true":
+        avisar("🧪 Prueba del vigilante de entradas",
+               "Si te llega este mensaje, los avisos funcionan correctamente.")
+        return
+
+    estado = cargar_estado()
+    estado["ultima_revision"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")  # un commit al día mantiene vivo el repo
+    analisis, error = revisar_pagina(estado)
+    atender_comandos(estado, analisis, error)
     guardar_estado(estado)
 
 

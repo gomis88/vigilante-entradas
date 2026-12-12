@@ -57,6 +57,16 @@ Si tu correo no es Gmail, añade también `SMTP_SERVIDOR` (y `SMTP_PUERTO` si no
 
 **Comprobación importante:** si en vez de «✅ Vigilante activado» no llega nada, abre la ejecución en Actions y mira el registro. Si pone «No se pudo revisar la página», significa que la web bloquea a GitHub. En ese caso hay que usar otro método.
 
+## Comandos del bot
+
+Todos los avisos llevan un botón **🎟️ Ir a la web de entradas**. Además, puedes escribirle al bot:
+
+- `/estado`: te dice si ya están a la venta y cuándo revisó la página por última vez.
+- `/web`: te manda el botón para abrir la web.
+- `/prueba`: envía un mensaje de prueba.
+
+El bot responde en unos minutos, no al instante, porque lee tus mensajes cada vez que revisa la web. Solo responde a tu chat (`TELEGRAM_CHAT_ID`).
+
 ## Para apagarlo
 
 **Actions → Vigilar entradas → «···» → Disable workflow**. Hazlo cuando ya tengas tus entradas o después del concierto (27/02/2027).
