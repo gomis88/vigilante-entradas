@@ -66,5 +66,7 @@
     "|",
     "Política de Cookies"
   ],
-  "avisado_venta": false
+  "avisado_venta": false,
+  "comandos_registrados": true,
+  "telegram_offset": 173855470
 }
