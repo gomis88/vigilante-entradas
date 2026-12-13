@@ -1,5 +1,5 @@
 {
-  "ultima_revision": "2026-12-12",
+  "ultima_revision": "2026-12-13",
   "fallos_seguidos": 0,
   "base": {
     "pagina_ok": true,
@@ -68,5 +68,5 @@
   ],
   "avisado_venta": false,
   "comandos_registrados": true,
-  "telegram_offset": 173855470
+  "telegram_offset": 173855477
 }
